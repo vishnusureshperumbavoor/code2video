@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.c2v/
+.c2v-inspect/
+scenes/*.mp4
+scenes/*.webm
+*.log
+.DS_Store

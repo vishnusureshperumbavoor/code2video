@@ -1,0 +1,23 @@
+[project]
+name = "code2video"
+version = "0.1.0"
+description = "Spec/code to 3D video via headless Blender"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.5",
+    "typer>=0.9",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+c2v = "c2v.cli:app"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["c2v*"]

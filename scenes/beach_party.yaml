@@ -1,0 +1,104 @@
+# Multi-character beach hangout.
+#
+# A wide static shot on the shoreline with four characters doing different
+# things at once, all driven by baked skeletal clips:
+#
+#   - two Quaternius UAL mannequins (43 CC0 clips) dancing / idling
+#   - Michelle (Mixamo rig) doing a samba
+#   - the auto-rigged scan walking across the background (root `travel`)
+#
+# Because the camera is static, each character keeps its own clip timing and
+# the walker simply crosses the frame. Try `--preview` first (2s, half res).
+scene:
+  name: beach_party
+  environment:
+    background_color: [0.42, 0.66, 0.9]
+    strength: 0.8
+
+  ground:
+    size: 400
+    position: [0, 0, 0]
+    material:
+      color: [0.62, 0.5, 0.33]
+      roughness: 0.95
+      variation: 0.18
+      noise_scale: 4
+
+  water:
+    size: 200
+    position: [0, 105, 0.02]
+    foam_width: 1.6
+    foam_color: [0.9, 0.96, 0.96]
+    material:
+      color: [0.01, 0.13, 0.22]
+      roughness: 0.15
+      transmission: 0.25
+      ior: 1.33
+
+  models:
+    # Front-left: a mannequin dancing (short 1s loop -> needs loop: true).
+    - file: ../assets/models/UAL1_Standard.glb
+      name: dancer_left
+      position: [-2.8, 0.4, 0]
+      rotation: [0, 0, 0]
+      animation:
+        kind: clip
+        clip: Dance_Loop_Armature
+        loop: true
+
+    # Centre, slightly deeper: a second mannequin idling, so the two read as a
+    # pair and not a mirror image.
+    - file: ../assets/models/UAL1_Standard.glb
+      name: idler_centre
+      position: [0.3, 1.4, 0]
+      rotation: [0, 0, 0]
+      animation:
+        kind: clip
+        clip: Idle_Loop_Armature
+        loop: true
+
+    # Front-right: Michelle samba-dancing.
+    - file: ../assets/models/Michelle.glb
+      name: dancer_right
+      position: [3.0, 0.2, 0]
+      rotation: [0, 0, 0]
+      animation:
+        kind: clip
+        clip: SambaDance_Character
+        loop: true
+
+    # Background: the autograined scan walking left -> right behind the group.
+    # rotation z=+90deg makes her face +X, the direction of `travel`.
+    - file: ../assets/models/mia/girl_model_bikini_walk.glb
+      name: walker
+      position: [-5.5, 3.4, 0]
+      rotation: [0, 0, 1.5708]
+      animation:
+        kind: clip
+        clip: Walk_Armature
+        loop: true
+        travel: 4.5
+
+  camera:
+    position: [0, -12.0, 3.0]
+    look_at: [0, 1.5, 1.3]
+    path: static
+    lens: 40
+
+  lights:
+    - type: sun
+      energy: 3.2
+      rotation: [0.9, 0.15, 0.6]
+    - type: area
+      energy: 450
+      position: [-5, -3, 6]
+      size: 8
+
+render:
+  engine: eevee
+  resolution: [1280, 720]
+  fps: 24
+  frames: 144
+  samples: 32
+  output: beach_party.mp4
+  crf: 18

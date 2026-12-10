@@ -1,0 +1,49 @@
+# Demonstrates the ``clip`` animation kind: a rigged GLB playing a baked action.
+# Michelle.glb is Mixamo-rigged and ships with a SambaDance action.
+scene:
+  name: michelle_dance
+  environment:
+    background_color: [0.42, 0.66, 0.9]
+    strength: 0.8
+
+  ground:
+    type: plane
+    size: 400
+    position: [0, 0, 0]
+    material:
+      color: [0.62, 0.5, 0.33]
+      roughness: 0.95
+      variation: 0.18
+      noise_scale: 4
+
+  models:
+    - file: ../assets/models/Michelle.glb
+      name: dancer
+      position: [0, 0, 0]
+      animation:
+        kind: clip
+        clip: SambaDance_Character
+
+  camera:
+    position: [0, -7.5, 2.4]
+    look_at: [0, 0, 1.3]
+    path: static
+    lens: 50
+
+  lights:
+    - type: sun
+      energy: 3.0
+      rotation: [0.9, 0.15, 0.6]
+    - type: area
+      energy: 400
+      position: [-5, -3, 6]
+      size: 8
+
+render:
+  engine: eevee
+  resolution: [1280, 720]
+  fps: 24
+  frames: 96
+  samples: 32
+  output: michelle_dance.mp4
+  crf: 18
