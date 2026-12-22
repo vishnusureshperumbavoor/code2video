@@ -8,3 +8,8 @@ scenes/*.mp4
 scenes/*.webm
 *.log
 .DS_Store
+.env
+.env.*
+!.env.example
+assets/models/*
+!assets/models/.gitkeep

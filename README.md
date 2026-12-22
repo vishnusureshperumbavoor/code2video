@@ -46,6 +46,15 @@ Two examples ship with the repo:
 
 Blender is discovered on `PATH` or via `C2V_BLENDER=/path/to/blender`.
 
+## Model assets
+
+Character `.glb` models are **not included** in this repo: they are
+third-party assets under their own licenses. The example specs reference
+files under `assets/models/` (e.g. `UAL1_Standard.glb`, `Michelle.glb`) —
+place your own rigged GLB characters there, or point a spec's
+`models[].file` at any GLB you have the rights to use. Run
+`c2v inspect <model>.glb` to check its armatures and actions.
+
 ## CLI
 
 | Command | Purpose |
