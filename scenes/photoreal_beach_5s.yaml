@@ -1,0 +1,82 @@
+# Photoreal beach: Poly Haven CC0 HDRI sky + Coast Sand 01 PBR set (2k).
+# Water uses glossy reflection of the HDRI sky, shape-key wave displacement
+# with crest foam, and sand normals at high repeat as ripple detail (Poly
+# Haven has no water-surface texture set). HDRI rotation (-84deg) aligns the
+# HDRI sun azimuth with the sun light below (elev ~15deg to match the HDRI).
+# Empty beach: no characters or props, environment only.
+# Preview:  c2v render scenes/photoreal_beach.yaml --preview
+# Full:     c2v render scenes/photoreal_beach.yaml
+# Iterate:  c2v sheet  scenes/photoreal_beach.yaml
+scene:
+  name: photoreal_beach_5s
+  environment:
+    hdri: ../assets/hdri/belfast_sunset_puresky_2k.hdr
+    hdri_rotation_degrees: 90
+    strength: 0.85
+    mist_start: 25
+    mist_depth: 120
+    haze_color: [0.78, 0.84, 0.9]
+
+  ground:
+    type: plane
+    size: 400
+    position: [0, 0, 0]
+    wet_band_width: 1.0
+    wet_image: ../assets/textures/pbr/coast_sand_wet_2k.jpg
+    material:
+      image: ../assets/textures/pbr/coast_sand_01_diff_2k.jpg
+      roughness_image: ../assets/textures/pbr/coast_sand_01_rough_2k.jpg
+      normal_image: ../assets/textures/pbr/coast_sand_01_nor_dx_2k.jpg
+      texture_repeat: 48
+      roughness: 1.0
+
+  water:
+    type: plane
+    size: 200
+    position: [0, 105, 0.06]
+    foam_width: 0.0
+    wave_height: 0.12
+    wave_length: 7
+    wave_speed: 0.9
+    foam_height: 0.06
+    surge_amplitude: 1.2
+    surge_period_seconds: 5
+    subdivisions: 128
+    material:
+      color: [0.008, 0.09, 0.15]
+      roughness: 0.18
+      transmission: 0.35
+      ior: 1.33
+      variation: 0.2
+      noise_scale: 3
+      bump: 0.3
+      bump_scale: 6
+
+  models: []
+
+  camera:
+    position: [2.5, 3.2, 0.35]
+    look_at: [-3.0, 4.6, 0.05]
+    path: static
+    lens: 55
+    focus_distance: 5.5
+    aperture_fstop: 2.8
+    noise_amplitude: 0.015
+
+  lights:
+    - {type: sun, energy: 3.2, rotation: [1.25, 0.35, 0.9]}
+    - {type: area, energy: 250, position: [-4, -3, 5], size: 6}
+
+render:
+  engine: eevee
+  motion_blur: true
+  adaptive_sampling: true
+  adaptive_threshold: 0.02
+  denoising: true
+  denoiser: OPENIMAGEDENOISE
+  resolution: [854, 480]
+  fps: 24
+  frames: 120
+  samples: 32
+  output: photoreal_beach_5s.mp4
+  crf: 16

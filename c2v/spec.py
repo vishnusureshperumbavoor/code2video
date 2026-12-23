@@ -60,6 +60,10 @@ class Water(BaseModel):
     wave_length: float = 16.0
     wave_speed: float = 1.0
     foam_height: float = 0.0
+    # Shoreline surge: oscillate the water plane toward/away from the sand
+    # (metres + period seconds) so the edge washes in and out.
+    surge_amplitude: float = 0.0
+    surge_period_seconds: float = 6.0
     subdivisions: int = 128
     material: Material = Field(
         default_factory=lambda: Material(

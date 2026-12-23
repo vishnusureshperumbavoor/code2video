@@ -401,6 +401,17 @@ def add_water_plane(spec: dict, frames: int, fps: int):
         for j, block in enumerate(blocks[1:], start=1):
             block.value = 1.0 if j == 1 else 0.0
         log(f"water: {frames} shape-key wave frames, height={wave_h}")
+
+    surge = float(spec.get("surge_amplitude", 0.0) or 0.0)
+    if surge > 0.0 and frames > 1:
+        period = max(0.5, float(spec.get("surge_period_seconds", 6.0)))
+        base_y = float(obj.location.y)
+        for frame in range(1, frames + 1):
+            phase = 2.0 * math.pi * (frame - 1) / (fps * period)
+            obj.location.y = base_y - surge * (0.5 - 0.5 * math.cos(phase))
+            obj.keyframe_insert(data_path="location", index=1, frame=frame)
+        set_fcurve_interpolation(obj, "location", "LINEAR", index=1)
+        log(f"water: surge amplitude={surge:.2f} m period={period:.1f} s")
     return obj
 
 
