@@ -389,10 +389,17 @@ def add_water_plane(spec: dict, frames: int, fps: int):
                     + 0.12 * math.sin(two_pi * (0.3 * x - y) / (length * 0.18) + 0.6 * phase)
                 )
                 key.data[i].co.z = wave_h * h
-            blocks = obj.data.shape_keys.key_blocks
-            for j, block in enumerate(blocks[1:], start=1):
-                block.value = 1.0 if j == frame else 0.0
+        # Keyframe each block only around its own frame (3 inserts/block)
+        # instead of every block on every frame (frames**2 inserts, which
+        # dominates build time for long renders).
+        blocks = obj.data.shape_keys.key_blocks
+        for j, block in enumerate(blocks[1:], start=1):
+            points = {max(1, j - 1): 0.0, min(frames, j + 1): 0.0, j: 1.0}
+            for frame, value in sorted(points.items()):
+                block.value = value
                 block.keyframe_insert("value", frame=frame)
+        for j, block in enumerate(blocks[1:], start=1):
+            block.value = 1.0 if j == 1 else 0.0
         log(f"water: {frames} shape-key wave frames, height={wave_h}")
     return obj
 
