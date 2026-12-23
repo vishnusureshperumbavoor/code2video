@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import sys
 import time
 import traceback
@@ -65,7 +66,39 @@ def make_material(
     set_input(bsdf, ["Transmission Weight", "Transmission"], float(spec.get("transmission", 0.0)))
     set_input(bsdf, ["IOR", "Index of Refraction"], float(spec.get("ior", 1.45)))
 
-    if variation > 0.0:
+    def _image_node(path, *, non_color=False):
+        node = nt.nodes.new("ShaderNodeTexImage")
+        node.image = bpy.data.images.load(path, check_existing=True)
+        if non_color:
+            try:
+                node.image.colorspace_settings.name = "Non-Color"
+            except Exception:
+                pass
+        repeat_spec = spec.get("texture_repeat", 1.0)
+        if isinstance(repeat_spec, (list, tuple)):
+            repeat = (float(repeat_spec[0]), float(repeat_spec[1]), float(repeat_spec[0]))
+        else:
+            repeat = (float(repeat_spec),) * 3
+        if repeat != (1.0, 1.0, 1.0):
+            texcoord = nt.nodes.new("ShaderNodeTexCoord")
+            mapping = nt.nodes.new("ShaderNodeMapping")
+            mapping.inputs["Scale"].default_value = repeat
+            nt.links.new(texcoord.outputs["UV"], mapping.inputs["Vector"])
+            nt.links.new(mapping.outputs["Vector"], node.inputs["Vector"])
+        return node
+
+    image_path = spec.get("image")
+    tex_img = None
+    if image_path and os.path.isfile(image_path):
+        tex_img = _image_node(image_path)
+        nt.links.new(tex_img.outputs["Color"], bsdf.inputs["Base Color"])
+
+    roughness_path = spec.get("roughness_image")
+    if roughness_path and os.path.isfile(roughness_path):
+        rough_node = _image_node(roughness_path, non_color=True)
+        nt.links.new(rough_node.outputs["Color"], bsdf.inputs["Roughness"])
+
+    if tex_img is None and variation > 0.0:
         noise = nt.nodes.new("ShaderNodeTexNoise")
         noise.inputs["Scale"].default_value = float(noise_scale)
         noise.inputs["Detail"].default_value = 8.0
@@ -75,36 +108,127 @@ def make_material(
         nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
 
+    normal_path = spec.get("normal_image")
+    if normal_path and os.path.isfile(normal_path):
+        normal_node = _image_node(normal_path, non_color=True)
+        normal_map = nt.nodes.new("ShaderNodeNormalMap")
+        nt.links.new(normal_node.outputs["Color"], normal_map.inputs["Color"])
+        nt.links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+    foam_height = float(spec.get("foam_height", 0.0) or 0.0)
+    if foam_height > 0.0:
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(geo.outputs["Position"], sep.inputs["Vector"])
+        map_range = nt.nodes.new("ShaderNodeMapRange")
+        map_range.inputs["From Min"].default_value = foam_height
+        map_range.inputs["From Max"].default_value = foam_height + float(spec.get("wave_height", 0.3) or 0.3)
+        if hasattr(map_range, "clamp"):
+            map_range.clamp = True
+        nt.links.new(sep.outputs["Z"], map_range.inputs["Value"])
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = float(spec.get("foam_noise_scale", spec.get("noise_scale", 24.0)))
+        noise.inputs["Detail"].default_value = 6.0
+        multiply = nt.nodes.new("ShaderNodeMath")
+        multiply.operation = "MULTIPLY"
+        nt.links.new(map_range.outputs["Result"], multiply.inputs[0])
+        nt.links.new(noise.outputs["Fac"], multiply.inputs[1])
+        mix = nt.nodes.new("ShaderNodeMixRGB")
+        nt.links.new(multiply.outputs["Value"], mix.inputs["Fac"])
+        existing = bsdf.inputs["Base Color"].links
+        if existing:
+            nt.links.new(existing[0].from_socket, mix.inputs["Color1"])
+        else:
+            mix.inputs["Color1"].default_value = (*base, 1.0)
+        mix.inputs["Color2"].default_value = (*spec.get("foam_color", (0.92, 0.96, 0.96)), 1.0)
+        nt.links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+
     if float(spec.get("transmission", 0.0)) > 0.0 and hasattr(mat, "use_screen_refraction"):
         mat.use_screen_refraction = True
 
-    if bump > 0.0:
-        tex = nt.nodes.new("ShaderNodeTexNoise")
-        tex.inputs["Scale"].default_value = 30.0
-        tex.inputs["Detail"].default_value = 6.0
+    effective_bump = float(spec.get("bump", 0.0)) or bump
+    if effective_bump > 0.0:
+        if tex_img is not None:
+            height_output = tex_img.outputs["Color"]
+        else:
+            tex = nt.nodes.new("ShaderNodeTexNoise")
+            tex.inputs["Scale"].default_value = float(spec.get("bump_scale", 30.0))
+            tex.inputs["Detail"].default_value = 6.0
+            height_output = tex.outputs["Fac"]
         bump_node = nt.nodes.new("ShaderNodeBump")
-        bump_node.inputs["Strength"].default_value = bump
-        nt.links.new(tex.outputs["Fac"], bump_node.inputs["Height"])
+        bump_node.inputs["Strength"].default_value = effective_bump
+        nt.links.new(height_output, bump_node.inputs["Height"])
         nt.links.new(bump_node.outputs["Normal"], bsdf.inputs["Normal"])
-        mat["c2v_bump"] = bump
+        mat["c2v_bump"] = effective_bump
 
     return mat
 
 
+def _configure_cycles_gpu(scene) -> None:
+    """Enable GPU devices for Cycles when available; else stay on CPU.
+
+    Headless Blender defaults to CPU even on GPU machines. Probe the
+    compute backends, enable every non-CPU device found, and only then
+    switch the render device to GPU. Any failure leaves the CPU path.
+    """
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+    except Exception as exc:
+        log(f"WARNING: Cycles GPU probe unavailable ({exc!r}); using CPU")
+        return
+    for backend in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "OPTIMAL"):
+        try:
+            prefs.compute_device_type = backend
+            prefs.get_devices()
+        except Exception:
+            continue
+        gpu_devices = [d for d in prefs.devices if d.type != "CPU"]
+        if gpu_devices:
+            for device in gpu_devices:
+                device.use = True
+            try:
+                scene.cycles.device = "GPU"
+            except Exception:
+                pass
+            names = ", ".join(f"{d.name} ({d.type})" for d in gpu_devices)
+            log(f"Cycles GPU enabled via {backend}: {names}")
+            return
+    log("WARNING: no Cycles GPU devices found; rendering on CPU")
+
+
 def pick_engine(requested: str) -> str:
-    r = bpy.context.scene.render
-    items = {item.identifier for item in r.bl_rna.properties["engine"].enum_items}
+    # NOTE: render.engine enum_items is dynamic and only lists EEVEE on some
+    # builds (e.g. 4.0.2), even though assigning "CYCLES" works. Probe by
+    # assignment instead of trusting the enum list.
+    render = bpy.context.scene.render
     if requested == "cycles":
-        return "CYCLES" if "CYCLES" in items else "BLENDER_EEVEE"
-    for candidate in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
-        if candidate in items:
-            return candidate
-    return "CYCLES"
+        candidates = ("CYCLES", "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE")
+    else:
+        candidates = ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE", "CYCLES")
+    for candidate in candidates:
+        try:
+            render.engine = candidate
+        except TypeError:
+            continue
+        return candidate
+    return candidates[-1]
 
 
 def aim_at(obj, target) -> None:
     direction = target - obj.location
     obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def set_fcurve_interpolation(obj, data_path: str, mode: str, index: int | None = None) -> None:
+    ad = obj.animation_data
+    if not (ad and ad.action):
+        return
+    # action_fcurves() handles legacy (<=4.0) and slotted (4.4+/5.x) actions;
+    # Blender 5.2 removed Action.fcurves entirely.
+    for fc in action_fcurves(ad.action):
+        if fc.data_path == data_path and (index is None or fc.array_index == index):
+            for kp in fc.keyframe_points:
+                kp.interpolation = mode
 
 
 def keyframe_linear(obj, data_path: str, frame: int, value) -> None:
@@ -114,12 +238,7 @@ def keyframe_linear(obj, data_path: str, frame: int, value) -> None:
     else:
         setattr(obj, data_path, value)
     obj.keyframe_insert(data_path=data_path, frame=frame)
-    ad = obj.animation_data
-    if ad and ad.action:
-        for fc in ad.action.fcurves:
-            if fc.data_path == data_path:
-                for kp in fc.keyframe_points:
-                    kp.interpolation = "LINEAR"
+    set_fcurve_interpolation(obj, data_path, "LINEAR")
 
 
 # --------------------------------------------------------------------------
@@ -146,6 +265,13 @@ def build_environment(env: dict) -> None:
     if hdri and os.path.isfile(hdri):
         tex = nt.nodes.new("ShaderNodeTexEnvironment")
         tex.image = bpy.data.images.load(hdri, check_existing=True)
+        rotation = float(env.get("hdri_rotation_degrees", 0.0) or 0.0)
+        if rotation:
+            texcoord = nt.nodes.new("ShaderNodeTexCoord")
+            mapping = nt.nodes.new("ShaderNodeMapping")
+            mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rotation))
+            nt.links.new(texcoord.outputs["Generated"], mapping.inputs["Vector"])
+            nt.links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
         nt.links.new(tex.outputs["Color"], bg.inputs["Color"])
     else:
         bg.inputs["Color"].default_value = (*env.get("background_color", (0.4, 0.7, 0.9)), 1.0)
@@ -165,6 +291,109 @@ def add_plane(name: str, spec: dict, material: dict, *, bump: float = 0.0) -> bp
             noise_scale=float(material.get("noise_scale", 8.0)),
         )
     )
+    return obj
+
+
+def add_prop(spec: dict) -> bpy.types.Object:
+    ptype = spec.get("type", "box")
+    position = tuple(spec.get("position", (0, 0, 0)))
+    rotation = tuple(spec.get("rotation", (0, 0, 0)))
+    if ptype == "cylinder":
+        bpy.ops.mesh.primitive_cylinder_add(
+            radius=0.5, depth=1.0, vertices=24, location=position, rotation=rotation
+        )
+    elif ptype == "sphere":
+        bpy.ops.mesh.primitive_uv_sphere_add(
+            radius=0.5, segments=32, ring_count=16, location=position, rotation=rotation
+        )
+    elif ptype == "cone":
+        bpy.ops.mesh.primitive_cone_add(
+            radius1=0.5, radius2=0.0, depth=1.0, vertices=24,
+            location=position, rotation=rotation,
+        )
+    else:
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=position, rotation=rotation)
+    obj = bpy.context.object
+    obj.name = spec.get("name") or f"prop_{ptype}"
+    obj.dimensions = tuple(spec.get("size", (1.0, 1.0, 1.0)))
+    obj.data.materials.append(
+        make_material(
+            f"{obj.name}_mat",
+            spec.get("material") or {},
+            variation=float((spec.get("material") or {}).get("variation", 0.0)),
+            noise_scale=float((spec.get("material") or {}).get("noise_scale", 8.0)),
+        )
+    )
+    return obj
+
+
+def add_scatter(spec: dict, base_z: float = 0.0) -> None:
+    rng = random.Random(int(spec.get("seed", 0)))
+    x0, y0 = spec.get("area_min", (-10.0, -10.0))
+    x1, y1 = spec.get("area_max", (10.0, 10.0))
+    lo = float(spec.get("size_min", 0.2))
+    hi = float(spec.get("size_max", 1.0))
+    for i in range(int(spec.get("count", 0))):
+        sx, sy, sz = (rng.uniform(lo, hi) for _ in range(3))
+        add_prop({
+            "type": spec.get("type", "box"),
+            "name": f"scatter_{i}",
+            "position": (rng.uniform(x0, x1), rng.uniform(y0, y1), base_z + sz / 2.0),
+            "rotation": (0.0, 0.0, rng.uniform(0.0, 2.0 * math.pi)),
+            "size": (sx, sy, sz),
+            "material": spec.get("material") or {},
+        })
+
+
+def add_water_plane(spec: dict, frames: int, fps: int):
+    """Water surface: subdivided grid with per-frame shape-key waves.
+
+    Deterministic and bake-free: each frame gets its own shape key holding
+    the wave heightfield at that time, keyframed as a hard step.
+    """
+    size = float(spec.get("size", 200.0))
+    subdiv = int(spec.get("subdivisions", 128))
+    bpy.ops.mesh.primitive_grid_add(
+        x_subdivisions=subdiv, y_subdivisions=subdiv, size=size,
+        location=spec.get("position", (0, 0, 0)),
+    )
+    obj = bpy.context.object
+    obj.name = "water"
+    mat_spec = dict(spec.get("material") or {})
+    mat_spec["foam_height"] = float(spec.get("foam_height", 0.0) or 0.0)
+    mat_spec["foam_color"] = spec.get("foam_color", (0.92, 0.96, 0.96))
+    mat_spec["wave_height"] = float(spec.get("wave_height", 0.0) or 0.0)
+    obj.data.materials.append(
+        make_material(
+            "water_mat", mat_spec, bump=0.05,
+            variation=float(mat_spec.get("variation", 0.0)),
+            noise_scale=float(mat_spec.get("noise_scale", 8.0)),
+        )
+    )
+
+    wave_h = float(spec.get("wave_height", 0.0) or 0.0)
+    if wave_h > 0.0 and frames > 1:
+        length = float(spec.get("wave_length", 16.0))
+        speed = float(spec.get("wave_speed", 1.0))
+        mesh = obj.data
+        coords = [(v.co.x, v.co.y) for v in mesh.vertices]
+        two_pi = 2.0 * math.pi
+        for frame in range(1, frames + 1):
+            t = (frame - 1) / max(1, fps)
+            key = obj.shape_key_add(name=f"wave_{frame:03d}", from_mix=False)
+            phase = two_pi * speed * t / length
+            for i, (x, y) in enumerate(coords):
+                h = (
+                    0.62 * math.sin(two_pi * (y + 0.35 * x) / length + phase)
+                    + 0.26 * math.sin(two_pi * (0.7 * x + y) / (length * 0.35) + 1.7 * phase)
+                    + 0.12 * math.sin(two_pi * (0.3 * x - y) / (length * 0.18) + 0.6 * phase)
+                )
+                key.data[i].co.z = wave_h * h
+            blocks = obj.data.shape_keys.key_blocks
+            for j, block in enumerate(blocks[1:], start=1):
+                block.value = 1.0 if j == frame else 0.0
+                block.keyframe_insert("value", frame=frame)
+        log(f"water: {frames} shape-key wave frames, height={wave_h}")
     return obj
 
 
@@ -273,6 +502,34 @@ def find_action(wanted: str):
     return None
 
 
+def rig_warnings(entry: dict, armature) -> list[str]:
+    """Cheap rig sanity checks (Moltbook walk-cycle postmortems).
+
+    Two classic silent failures: a non-unit armature scale (double-transform
+    on export) and COPY_* constraints on pose bones, which silently override
+    keyframed channels on those bones while you edit them.
+    """
+    warnings: list[str] = []
+    name = entry["model"].get("name") or armature.name
+    scale = tuple(float(v) for v in armature.scale)
+    if any(abs(v - 1.0) > 0.01 for v in scale):
+        warnings.append(
+            f"{name}: armature '{armature.name}' has non-unit scale "
+            f"{tuple(round(v, 3) for v in scale)} (likely double-transform on export)"
+        )
+    for pb in armature.pose.bones:
+        for con in pb.constraints:
+            if con.type in ("COPY_LOCATION", "COPY_ROTATION", "COPY_SCALE"):
+                warnings.append(
+                    f"{name}: pose bone '{pb.name}' has a {con.type} constraint; "
+                    "keyframed channels on this bone may be silently overridden"
+                )
+    entry.setdefault("warnings", []).extend(warnings)
+    for warning in warnings:
+        log(f"WARNING: rig check: {warning}")
+    return warnings
+
+
 def apply_clip(entry: dict, frames: int) -> None:
     model = entry["model"]
     anim = model.get("animation") or {}
@@ -283,6 +540,7 @@ def apply_clip(entry: dict, frames: int) -> None:
     if armature is None:
         log("WARNING: animation kind='clip' requested but model has no armature -- skipping")
         return
+    rig_warnings(entry, armature)
     wanted = anim.get("clip")
     action = None
     if wanted:
@@ -323,9 +581,13 @@ def apply_clip(entry: dict, frames: int) -> None:
         root = entry["root"]
         x0 = root.location.x
         # Only the X channel is keyed so auto-grounding can still adjust Z.
+        # LINEAR is load-bearing: Blender's default BEZIER interpolation on
+        # two keys eases the root in/out, so travel speed peaks mid-clip and
+        # the feet slide against a constant-speed looped cycle.
         for frame, value in ((1, x0), (frames, x0 + travel)):
             root.location.x = value
             root.keyframe_insert(data_path="location", index=0, frame=frame)
+        set_fcurve_interpolation(root, "location", "LINEAR", index=0)
         log(f"clip: root travel {travel:.2f} units over {frames} frames")
 
 
@@ -366,6 +628,11 @@ def build_camera(
     cam_data = bpy.data.cameras.new("c2v_camera")
     cam_data.lens = float(cam_spec.get("lens", 50.0))
     cam_data.clip_end = 1000.0
+    if cam_spec.get("focus_distance"):
+        cam_data.dof.use_dof = True
+        cam_data.dof.focus_distance = float(cam_spec["focus_distance"])
+        if cam_spec.get("aperture_fstop"):
+            cam_data.dof.aperture_fstop = float(cam_spec["aperture_fstop"])
     cam = bpy.data.objects.new("c2v_camera", cam_data)
     bpy.context.collection.objects.link(cam)
     cam.location = tuple(cam_spec.get("position", (0, -14, 7)))
@@ -375,6 +642,7 @@ def build_camera(
 
     follow = cam_spec.get("path") == "follow"
     target_loc = Vector(track or cam_spec.get("look_at", (0, 0, 1)))
+    cam_start = Vector(cam.location)
 
     if follow and track is not None:
         target = bpy.data.objects.new("c2v_follow_target", None)
@@ -391,6 +659,31 @@ def build_camera(
         keyframe_linear(cam, "location", frames, (cam_x0 + travel, cam_y0, cam_z0))
     else:
         aim_at(cam, target_loc)
+
+    noise_amp = float(cam_spec.get("noise_amplitude", 0.0) or 0.0)
+    if noise_amp > 0.0:
+        # Deterministic handheld drift: sum of sines at incommensurate
+        # frequencies, keyframed per frame on top of the base path.
+        def _drift(frame: int, phase: float) -> float:
+            return noise_amp * (
+                0.65 * math.sin(0.13 * frame + phase)
+                + 0.35 * math.sin(0.041 * frame + phase * 1.7)
+            )
+
+        span = max(1, frames - 1)
+        for frame in range(1, frames + 1):
+            t = (frame - 1) / span
+            base = cam_start.lerp(
+                Vector((cam_start.x + travel, cam_start.y, cam_start.z)), t
+            ) if (follow and track is not None) else cam_start
+            cam.location = (
+                base.x + _drift(frame, 0.0),
+                base.y + _drift(frame, 2.1),
+                base.z + 0.5 * _drift(frame, 4.2),
+            )
+            cam.keyframe_insert(data_path="location", frame=frame)
+        set_fcurve_interpolation(cam, "location", "LINEAR")
+        log(f"camera: handheld noise amplitude={noise_amp:.3f} m over {frames} frames")
 
 
 def configure_render(plan: dict) -> None:
@@ -423,7 +716,24 @@ def configure_render(plan: dict) -> None:
             if hasattr(eevee, attr):
                 setattr(eevee, attr, value)
     elif r.engine == "CYCLES":
+        _configure_cycles_gpu(scene)
         scene.cycles.samples = samples
+        cycles = scene.cycles
+        if hasattr(cycles, "use_adaptive_sampling"):
+            cycles.use_adaptive_sampling = bool(render.get("adaptive_sampling", False))
+        if hasattr(cycles, "adaptive_threshold"):
+            cycles.adaptive_threshold = float(render.get("adaptive_threshold", 0.01))
+        if hasattr(cycles, "use_denoising"):
+            cycles.use_denoising = bool(render.get("denoising", False))
+        denoiser = render.get("denoiser", "OPENIMAGEDENOISE")
+        if denoiser and hasattr(cycles, "denoiser"):
+            try:
+                cycles.denoiser = denoiser
+            except TypeError:
+                pass
+
+    if render.get("motion_blur"):
+        r.use_motion_blur = True
 
     try:
         scene.view_settings.view_transform = "AgX"
@@ -441,10 +751,261 @@ def configure_render(plan: dict) -> None:
     r.image_settings.compression = 15
     r.filepath = plan["_paths"]["frame_pattern"] + "####"
     r.use_file_extension = True
+    configure_haze(plan)
+
+
+def configure_haze(plan: dict) -> None:
+    """Distance haze via the mist pass (cheap atmospheric perspective)."""
+    env = plan["scene"]["environment"]
+    if env.get("mist_start") is None:
+        return
+    scene = bpy.context.scene
+    scene.view_layers[0].use_pass_mist = True
+    mist = scene.world.mist_settings
+    mist.start = float(env["mist_start"])
+    mist.depth = float(env.get("mist_depth") or 100.0)
+    try:
+        mist.falloff = "QUADRATIC"
+    except TypeError:
+        pass
+    try:
+        scene.use_nodes = True
+    except Exception:
+        pass
+    # Blender 5.x removed Scene.node_tree (compositor is a node group there);
+    # mist settings above are harmless, but the composite mix is skipped.
+    tree = getattr(scene, "node_tree", None)
+    if tree is None:
+        log("WARNING: haze: no scene node_tree on this Blender build; skipping mist composite")
+        return
+    tree.nodes.clear()
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    mix = tree.nodes.new("CompositorNodeMixRGB")
+    mix.inputs[2].default_value = (*env.get("haze_color", (0.78, 0.84, 0.9)), 1.0)
+    comp = tree.nodes.new("CompositorNodeComposite")
+    tree.links.new(rl.outputs["Image"], mix.inputs[1])
+    tree.links.new(rl.outputs["Mist"], mix.inputs[0])
+    tree.links.new(mix.outputs[0], comp.inputs["Image"])
+    log(f"haze: mist start={mist.start} depth={mist.depth}")
 
 
 def cleanup_orphans() -> None:
     bpy.ops.outliner.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+
+
+def _sample_frames(frames: int, count: int = 9) -> list[int]:
+    if frames <= 1:
+        return [1]
+    n = min(count, frames)
+    return sorted({1 + round(i * (frames - 1) / max(1, n - 1)) for i in range(n)})
+
+
+def _projected_bounds(entry: dict, cam, scene) -> tuple[float, bool] | None:
+    """(height fraction of frame, clipped?) for a model at the current frame."""
+    from bpy_extras.object_utils import world_to_camera_view
+
+    if cam is None:
+        return None
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    xs: list[float] = []
+    ys: list[float] = []
+    for obj in entry["objects"]:
+        if not is_rendered_mesh(obj):
+            continue
+        eval_obj = obj.evaluated_get(depsgraph)
+        try:
+            mesh = eval_obj.to_mesh()
+        except RuntimeError:
+            continue
+        if mesh is None:
+            continue
+        try:
+            verts = mesh.vertices
+            step = max(1, len(verts) // 4000)
+            matrix = eval_obj.matrix_world
+            for i in range(0, len(verts), step):
+                ndc = world_to_camera_view(scene, cam, matrix @ verts[i].co)
+                if ndc.z > 0:
+                    xs.append(float(ndc.x))
+                    ys.append(float(ndc.y))
+        finally:
+            eval_obj.to_mesh_clear()
+    if not xs or not ys:
+        return None
+    clipped = min(xs) < 0.0 or max(xs) > 1.0 or min(ys) < 0.0 or max(ys) > 1.0
+    return (max(ys) - min(ys)), clipped
+
+
+def flat_materials(entry: dict) -> list[str]:
+    """Material names with neither an image base color nor a normal map.
+
+    Detail that reads is light-response: a mesh shaded only by flat
+    procedural colors reads plastic/CGI regardless of poly count or engine.
+    """
+    names: list[str] = []
+    for obj in entry["objects"]:
+        if not is_rendered_mesh(obj):
+            continue
+        for mat in obj.data.materials:
+            if mat is None or not mat.use_nodes:
+                continue
+            bsdf = mat.node_tree.nodes.get("Principled BSDF")
+            if bsdf is None:
+                continue
+
+            def _linked_from_image(socket_name: str) -> bool:
+                socket = bsdf.inputs.get(socket_name)
+                return bool(
+                    socket and socket.links
+                    and socket.links[0].from_node.type in ("TEX_IMAGE", "NORMAL_MAP")
+                )
+
+            if not _linked_from_image("Base Color") and not _linked_from_image("Normal"):
+                names.append(mat.name)
+    return sorted(set(names))
+
+
+def validate_models(registry: list, frames: int, fps: int, ground_z: float) -> dict:
+    """Pre-render checks borrowed from Moltbook Blender postmortems.
+
+    Samples the posed scene before the expensive render and reports (never
+    fails on): ground clearance per sample (floating/sunk), subject framing
+    (too small or clipped by the lens), and foot-slide during contact for
+    travelling clips. Warnings are logged and returned for the manifest.
+    """
+    scene = bpy.context.scene
+    cam = scene.camera
+    warnings: list[str] = [w for e in registry for w in e.get("warnings", [])]
+    report: dict = {"warnings": warnings, "models": {}}
+    samples = _sample_frames(frames)
+    fps = max(1, int(fps))
+
+    for entry in registry:
+        name = entry["model"].get("name") or entry["root"].name
+        info: dict = {}
+
+        flat = flat_materials(entry)
+        if flat:
+            info["flat_materials"] = flat
+            warnings.append(
+                f"{name}: flat materials with no image/normal maps "
+                f"({', '.join(flat[:4])}) read plastic/CGI; engine choice cannot fix surfaces"
+            )
+
+        if entry["model"].get("ground", True):
+            clearances: dict[int, float] = {}
+            for frame in samples:
+                scene.frame_set(frame)
+                bpy.context.view_layer.update()
+                lowest = evaluated_min_z(entry["objects"])
+                if lowest is not None:
+                    clearances[frame] = round(float(lowest - ground_z), 4)
+            if clearances:
+                info["ground_clearance_m"] = clearances
+                floating = [f for f, c in clearances.items() if c > 0.05]
+                sunk = [f for f, c in clearances.items() if c < -0.02]
+                if floating:
+                    warnings.append(
+                        f"{name}: floating above ground at frames {floating} "
+                        f"(clearance up to {max(clearances.values()):.2f} m; grounding only fixes frame 1)"
+                    )
+                if sunk:
+                    warnings.append(
+                        f"{name}: below ground at frames {sunk} "
+                        f"(min clearance {min(clearances.values()):.2f} m)"
+                    )
+
+        heights: list[float] = []
+        clipped_count = 0
+        for frame in samples:
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            projected = _projected_bounds(entry, cam, scene)
+            if projected is not None:
+                height, clipped = projected
+                heights.append(round(float(height), 3))
+                clipped_count += int(clipped)
+        if heights:
+            heights_sorted = sorted(heights)
+            median_height = heights_sorted[len(heights_sorted) // 2]
+            info["frame_height_fraction"] = heights
+            info["clipped_samples"] = clipped_count
+            if median_height < 0.25:
+                warnings.append(
+                    f"{name}: subject fills only ~{median_height:.0%} of frame height "
+                    "(median over samples); move the camera closer or widen the lens"
+                )
+            if clipped_count > len(heights) // 2:
+                warnings.append(
+                    f"{name}: subject clipped by frame edge in {clipped_count}/{len(heights)} samples"
+                )
+
+        anim = entry["model"].get("animation") or {}
+        travel = float(anim.get("travel", 0.0))
+        if anim.get("kind") == "clip" and travel:
+            armature = find_armature(entry["objects"])
+            action = None
+            if armature and armature.animation_data:
+                action = armature.animation_data.action
+            cycle = frames
+            if action is not None:
+                cycle = int(round(action.frame_range[1] - action.frame_range[0])) or frames
+            foot_bones = [
+                pb for pb in armature.pose.bones
+                if "foot" in pb.name.lower() and "toe" not in pb.name.lower()
+            ] if armature else []
+            speeds: list[float] = []
+            signed_speeds: list[float] = []
+            for pb in foot_bones:
+                # Contact is relative to this foot's lowest point in the
+                # cycle (ankle-head height varies by rig), not absolute Z.
+                series = []
+                for frame in range(1, min(frames, cycle) + 1):
+                    scene.frame_set(frame)
+                    bpy.context.view_layer.update()
+                    series.append(armature.matrix_world @ pb.head)
+                if not series:
+                    continue
+                floor_z = min(w.z for w in series)
+                for prev_w, world in zip(series, series[1:]):
+                    if prev_w.z <= floor_z + 0.04 and world.z <= floor_z + 0.04:
+                        speeds.append(
+                            math.hypot(world.x - prev_w.x, world.y - prev_w.y) * fps
+                        )
+                        signed_speeds.append((world.x - prev_w.x) * fps)
+            if speeds:
+                mean_speed = sum(speeds) / len(speeds)
+                travel_speed = travel * fps / max(1, frames)
+                # Signed X residual: ideal travel speed = current - residual
+                # (contact foot should be stationary in world X while planted).
+                mean_signed = (
+                    sum(signed_speeds) / len(signed_speeds) if signed_speeds else 0.0
+                )
+                suggested = max(0.1, travel_speed - mean_signed)
+                info["foot_contact_speed_mps"] = {
+                    "mean": round(mean_speed, 3),
+                    "max": round(max(speeds), 3),
+                    "mean_signed_x": round(mean_signed, 3),
+                    "travel_speed_mps": round(travel_speed, 3),
+                    "suggested_travel_speed_mps": round(suggested, 3),
+                }
+                if mean_speed > 0.20:
+                    warnings.append(
+                        f"{name}: foot slide detected (mean contact-foot speed "
+                        f"{mean_speed:.2f} m/s vs travel {travel_speed:.2f} m/s); "
+                        f"try animation.travel for ~{suggested:.2f} m/s"
+                    )
+
+        report["models"][name] = info
+
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    # Rig-check warnings were already logged in apply_clip; log only new ones.
+    rig_count = sum(len(e.get("warnings", [])) for e in registry)
+    for warning in warnings[rig_count:]:
+        log(f"WARNING: validate: {warning}")
+    log(f"validate: {len(warnings)} warning(s), models={len(report['models'])}")
+    return report
 
 
 # --------------------------------------------------------------------------
@@ -466,13 +1027,15 @@ def main() -> int:
 
     build_environment(scene_spec["environment"])
 
+    frames = int(plan["render"].get("frames", 120))
+
     ground = scene_spec.get("ground")
     if ground:
         bump = 0.05 if ground["material"].get("roughness", 0.8) > 0.5 else 0.0
         add_plane("ground", ground, ground["material"], bump=bump)
     water = scene_spec.get("water")
     if water:
-        add_plane("water", water, water["material"], bump=0.05)
+        add_water_plane(water, frames, int(plan["render"].get("fps", 24)))
         foam_width = float(water.get("foam_width", 0.0))
         if foam_width > 0.0:
             size = float(water.get("size", 200.0))
@@ -489,6 +1052,42 @@ def main() -> int:
             }
             obj = add_plane("foam", foam, foam_mat)
             obj.scale[1] = foam_width / size
+
+    if ground and water:
+        wet_width = float(ground.get("wet_band_width", 0.0) or 0.0)
+        if wet_width > 0.0:
+            wsize = float(water.get("size", 200.0))
+            wx, wy, _wz = water.get("position", (0, 0, 0))
+            shore_y = wy - wsize / 2.0
+            gz = float(ground.get("position", (0, 0, 0))[2])
+            wet_mat = {
+                "color": [0.30, 0.25, 0.16],
+                "roughness": 0.55,
+                "variation": 0.25,
+                "noise_scale": 3.0,
+            }
+            if ground.get("wet_image"):
+                wet_mat["image"] = ground["wet_image"]
+            ground_mat = ground.get("material") or {}
+            for key in ("normal_image", "texture_repeat"):
+                if ground_mat.get(key):
+                    wet_mat[key] = ground_mat[key]
+            rep = ground_mat.get("texture_repeat", 1.0)
+            rep_x = float(rep[0]) if isinstance(rep, (list, tuple)) else float(rep)
+            wet_mat["texture_repeat"] = (rep_x, rep_x * (wet_width + 0.5) / wsize)
+            strip = {
+                "size": wsize,
+                "position": (wx, shore_y - wet_width / 2.0 + 0.5, gz + 0.01),
+            }
+            wet_obj = add_plane("wet_sand", strip, wet_mat, bump=0.05)
+            wet_obj.scale[1] = (wet_width + 0.5) / wsize
+            log(f"wet sand band: width={wet_width} at shore y={shore_y}")
+
+    ground_z = float(ground.get("position", (0, 0, 0))[2]) if ground else 0.0
+    for prop in scene_spec.get("props", []) or []:
+        add_prop(prop)
+    for scatter in scene_spec.get("scatters", []) or []:
+        add_scatter(scatter, ground_z)
 
     registry: list[dict] = []
     for model in scene_spec.get("models", []):
@@ -528,13 +1127,34 @@ def main() -> int:
     add_lights(scene_spec.get("lights", []))
     configure_render(plan)
 
+    # Closed-loop pre-render validation (contact-strip lesson): sample the
+    # posed scene and surface floating/sunk grounding, framing and
+    # foot-slide problems in the log + status, before spending the render.
+    validation: dict = {"warnings": [], "models": {}}
+    try:
+        validation = validate_models(
+            registry, frames, int(plan["render"].get("fps", 24)), ground_z
+        )
+    except Exception as exc:  # validation must never break a render
+        log(f"WARNING: validate: skipped ({exc!r})")
+
     scene.frame_set(1)
     out_dir = plan["_paths"]["frames_dir"]
     os.makedirs(out_dir, exist_ok=True)
 
     log(f"rendering {frames} frames with {scene.render.engine} "
         f"at {scene.render.resolution_x}x{scene.render.resolution_y}")
-    bpy.ops.render.render(animation=True)
+    try:
+        bpy.ops.render.render(animation=True)
+    except RuntimeError as exc:
+        # Some Blender builds ship without OpenImageDenoise; enabling it
+        # then fails the whole render. Fall back to no denoising and retry.
+        cycles = scene.cycles
+        if "denois" not in str(exc).lower() or not getattr(cycles, "use_denoising", False):
+            raise
+        log("WARNING: denoiser unavailable in this Blender build; disabling denoising and retrying")
+        cycles.use_denoising = False
+        bpy.ops.render.render(animation=True)
 
     status = {
         "ok": True,
@@ -545,6 +1165,8 @@ def main() -> int:
         "resolution": [scene.render.resolution_x, scene.render.resolution_y],
         "frames_dir": out_dir,
         "frame_pattern": plan["_paths"]["frame_pattern"] + "####.png",
+        "validation": validation,
+        "warnings": validation.get("warnings", []),
         "duration_seconds": round(time.time() - started, 2),
     }
     with open(plan["_paths"]["status"], "w", encoding="utf-8") as fh:

@@ -109,6 +109,7 @@ def render(
     output: Path | None = None,
     work_dir: Path | None = None,
     preview: bool = False,
+    photoreal: bool = False,
     keep_frames: bool = False,
     blender: str | None = None,
     quiet: bool = False,
@@ -122,7 +123,7 @@ def render(
     run_dir = (work_dir or (Path.cwd() / ".c2v" / f"{project.scene.name}-{stamp}")).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    plan = build_plan(project, spec_dir, run_dir, preview=preview)
+    plan = build_plan(project, spec_dir, run_dir, preview=preview, photoreal=photoreal)
     plan_path = run_dir / "plan.json"
     plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
 
@@ -164,7 +165,10 @@ def render(
         "duration_seconds": round(frame_count / max(1, int(project.render.fps)), 3),
         "resolution": status.get("resolution", list(project.render.resolution)),
         "render_seconds": status.get("duration_seconds"),
+        "warnings": status.get("warnings", []),
+        "validation": status.get("validation", {}),
         "preview": preview,
+        "photoreal": bool(photoreal or project.render.preset == "photoreal"),
         "run_dir": str(run_dir),
         "output": str(output),
         "wall_seconds": round((datetime.now(timezone.utc) - started).total_seconds(), 2),
